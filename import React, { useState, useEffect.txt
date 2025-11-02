@@ -1,0 +1,3219 @@
+import React, { useState, useEffect } from "react";
+import { base44 } from "@/api/base44Client";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import { Loader2, MapIcon, List } from "lucide-react";
+import JobCard from "../components/jobs/JobCard";
+import FiltersPanel from "../components/jobs/FiltersPanel";
+import UnlockModal from "../components/jobs/UnlockModal";
+import { toast } from "@/components/ui/use-toast";
+
+export default function JobsPage() {
+  const queryClient = useQueryClient();
+  const [user, setUser] = useState(null);
+  const [filters, setFilters] = useState({
+    trade: "",
+    borough: "",
+    urgency: "",
+    pay_min: "",
+    pay_max: ""
+  });
+  const [selectedJob, setSelectedJob] = useState(null);
+  const [showUnlockModal, setShowUnlockModal] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
+
+  useEffect(() => {
+    base44.auth.me().then(setUser).catch(() => setUser(null));
+    
+    // Get filters from URL
+    const urlParams = new URLSearchParams(window.location.search);
+    const urlFilters = {};
+    if (urlParams.get('trade')) urlFilters.trade = urlParams.get('trade');
+    if (urlParams.get('borough')) urlFilters.borough = urlParams.get('borough');
+    if (Object.keys(urlFilters).length > 0) {
+      setFilters(prev => ({ ...prev, ...urlFilters }));
+    }
+  }, []);
+
+  const { data: membership } = useQuery({
+    queryKey: ['my-membership', user?.email],
+    queryFn: async () => {
+      if (!user?.email) return null;
+      const memberships = await base44.entities.Membership.filter({ created_by: user.email });
+      return memberships.find(m => m.status === 'active') || null;
+    },
+    enabled: !!user?.email,
+    initialData: null
+  });
+
+  const { data: unlocks } = useQuery({
+    queryKey: ['my-unlocks', user?.email],
+    queryFn: () => base44.entities.Unlock.filter({ created_by: user.email }),
+    enabled: !!user?.email,
+    initialData: []
+  });
+
+  const { data: jobs, isLoading } = useQuery({
+    queryKey: ['jobs', filters],
+    queryFn: async () => {
+      const query = { status: 'active' };
+      if (filters.trade) query.trade = filters.trade;
+      if (filters.borough) query.borough = filters.borough;
+      if (filters.urgency) query.urgency = filters.urgency;
+      
+      let allJobs = await base44.entities.Job.filter(query, '-created_date');
+      
+      // Client-side filtering for pay range
+      if (filters.pay_min) {
+        const minPay = parseFloat(filters.pay_min);
+        allJobs = allJobs.filter(job => job.pay_max >= minPay);
+      }
+      if (filters.pay_max) {
+        const maxPay = parseFloat(filters.pay_max);
+        allJobs = allJobs.filter(job => job.pay_min <= maxPay);
+      }
+      
+      return allJobs;
+    },
+    initialData: []
+  });
+
+  const unlockMutation = useMutation({
+    mutationFn: async (job) => {
+      setIsProcessing(true);
+      
+      // Check if already unlocked
+      const existingUnlock = unlocks.find(u => u.job_id === job.id);
+      if (existingUnlock) {
+        throw new Error("Job already unlocked");
+      }
+
+      // Check points balance
+      if (membership.points_balance < job.unlock_cost_points) {
+        throw new Error("Insufficient points");
+      }
+
+      // Create unlock record
+      const unlock = await base44.entities.Unlock.create({
+        job_id: job.id,
+        job_title: job.title,
+        points_spent: job.unlock_cost_points,
+        method: 'points'
+      });
+
+      // Update membership points balance
+      const newBalance = membership.points_balance - job.unlock_cost_points;
+      await base44.entities.Membership.update(membership.id, {
+        points_balance: newBalance
+      });
+
+      // Create points transaction
+      await base44.entities.PointsTransaction.create({
+        user_email: user.email,
+        amount: -job.unlock_cost_points,
+        type: 'spend',
+        description: `Unlocked: ${job.title}`,
+        related_job_id: job.id,
+        balance_after: newBalance
+      });
+
+      // Update job unlock count
+      await base44.entities.Job.update(job.id, {
+        unlock_count: (job.unlock_count || 0) + 1
+      });
+
+      return unlock;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries(['my-unlocks']);
+      queryClient.invalidateQueries(['my-membership']);
+      queryClient.invalidateQueries(['jobs']);
+      setShowUnlockModal(false);
+      setSelectedJob(null);
+      toast({
+        title: "Success!",
+        description: "Job unlocked. Contact details are now visible.",
+      });
+    },
+    onError: (error) => {
+      toast({
+        title: "Error",
+        description: error.message || "Failed to unlock job",
+        variant: "destructive"
+      });
+    },
+    onSettled: () => {
+      setIsProcessing(false);
+    }
+  });
+
+  const handleUnlockClick = (job) => {
+    setSelectedJob(job);
+    setShowUnlockModal(true);
+  };
+
+  const handleResetFilters = () => {
+    setFilters({
+      trade: "",
+      borough: "",
+      urgency: "",
+      pay_min: "",
+      pay_max: ""
+    });
+  };
+
+  if (!user) {
+    return (
+      <div className="flex flex-col items-center justify-center min-h-screen p-4">
+        <div className="text-center">
+          <h2 className="text-2xl font-bold mb-4">Sign in to view jobs</h2>
+          <Button onClick={() => base44.auth.redirectToLogin()}>
+            Sign In
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  const hasUnlocked = (jobId) => unlocks.some(u => u.job_id === jobId);
+
+  return (
+    <div className="min-h-screen bg-gray-50 py-8 px-4 sm:px-6 lg:px-8">
+      <div className="max-w-7xl mx-auto">
+        <div className="mb-8">
+          <h1 className="text-3xl font-bold text-gray-900 mb-2">Available Jobs</h1>
+          <p className="text-gray-600">
+            {jobs.length} job{jobs.length !== 1 ? 's' : ''} found
+            {membership && ` • ${membership.points_balance} points available`}
+          </p>
+        </div>
+
+        <div className="grid lg:grid-cols-4 gap-6">
+          <div className="lg:col-span-1">
+            <FiltersPanel 
+              filters={filters}
+              onChange={setFilters}
+              onReset={handleResetFilters}
+            />
+          </div>
+
+          <div className="lg:col-span-3">
+            {isLoading ? (
+              <div className="flex items-center justify-center py-12">
+                <Loader2 className="w-8 h-8 animate-spin text-blue-600" />
+              </div>
+            ) : jobs.length === 0 ? (
+              <div className="text-center py-12 bg-white rounded-lg shadow">
+                <p className="text-gray-600 mb-4">No jobs match your filters</p>
+                <Button variant="outline" onClick={handleResetFilters}>
+                  Clear Filters
+                </Button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {jobs.map((job) => (
+                  <JobCard
+                    key={job.id}
+                    job={job}
+                    onUnlock={handleUnlockClick}
+                    hasUnlocked={hasUnlocked(job.id)}
+                    hasMembership={!!membership}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <UnlockModal
+        job={selectedJob}
+        isOpen={showUnlockModal}
+        onClose={() => {
+          setShowUnlockModal(false);
+          setSelectedJob(null);
+        }}
+        onConfirm={unlockMutation.mutate}
+        pointsBalance={membership?.points_balance || 0}
+        isProcessing={isProcessing}
+      />
+    </div>
+  );
+}
+import React, { useState } from "react";
+import { base44 } from "@/api/base44Client";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { CheckCircle, Zap, Star, Crown, Loader2 } from "lucide-react";
+import { useNavigate } from "react-router-dom";
+import { createPageUrl } from "@/utils";
+import { toast } from "@/components/ui/use-toast";
+
+export default function MembershipPlans() {
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const [user, setUser] = useState(null);
+  const [processingPlan, setProcessingPlan] = useState(null);
+
+  React.useEffect(() => {
+    base44.auth.me().then(setUser).catch(() => {
+      base44.auth.redirectToLogin(createPageUrl("MembershipPlans"));
+    });
+  }, []);
+
+  const { data: plans, isLoading } = useQuery({
+    queryKey: ['plans'],
+    queryFn: () => base44.entities.Plan.filter({ is_active: true }, 'display_order'),
+    initialData: [],
+  });
+
+  const { data: currentMembership } = useQuery({
+    queryKey: ['my-membership', user?.email],
+    queryFn: async () => {
+      if (!user?.email) return null;
+      const memberships = await base44.entities.Membership.filter({ created_by: user.email });
+      return memberships.find(m => m.status === 'active') || null;
+    },
+    enabled: !!user?.email,
+    initialData: null
+  });
+
+  const purchaseMutation = useMutation({
+    mutationFn: async (plan) => {
+      setProcessingPlan(plan.id);
+      
+      // Simulate checkout (in production this would create Stripe session)
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      
+import React, { useState, useEffect } from "react";
+import { base44 } from "@/api/base44Client";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import { Loader2, MapIcon, List } from "lucide-react";
+import JobCard from "../components/jobs/JobCard";
+import FiltersPanel from "../components/jobs/FiltersPanel";
+import UnlockModal from "../components/jobs/UnlockModal";
+import { toast } from "@/components/ui/use-toast";
+
+export default function JobsPage() {
+  const queryClient = useQueryClient();
+  const [user, setUser] = useState(null);
+  const [filters, setFilters] = useState({
+    trade: "",
+    borough: "",
+    urgency: "",
+    pay_min: "",
+    pay_max: ""
+  });
+  const [selectedJob, setSelectedJob] = useState(null);
+  const [showUnlockModal, setShowUnlockModal] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
+
+  useEffect(() => {
+    base44.auth.me().then(setUser).catch(() => setUser(null));
+    
+    // Get filters from URL
+    const urlParams = new URLSearchParams(window.location.search);
+    const urlFilters = {};
+    if (urlParams.get('trade')) urlFilters.trade = urlParams.get('trade');
+    if (urlParams.get('borough')) urlFilters.borough = urlParams.get('borough');
+    if (Object.keys(urlFilters).length > 0) {
+      setFilters(prev => ({ ...prev, ...urlFilters }));
+    }
+  }, []);
+
+  const { data: membership } = useQuery({
+    queryKey: ['my-membership', user?.email],
+    queryFn: async () => {
+      if (!user?.email) return null;
+      const memberships = await base44.entities.Membership.filter({ created_by: user.email });
+      return memberships.find(m => m.status === 'active') || null;
+    },
+    enabled: !!user?.email,
+    initialData: null
+  });
+
+  const { data: unlocks } = useQuery({
+    queryKey: ['my-unlocks', user?.email],
+    queryFn: () => base44.entities.Unlock.filter({ created_by: user.email }),
+    enabled: !!user?.email,
+    initialData: []
+  });
+
+  const { data: jobs, isLoading } = useQuery({
+    queryKey: ['jobs', filters],
+    queryFn: async () => {
+      const query = { status: 'active' };
+      if (filters.trade) query.trade = filters.trade;
+      if (filters.borough) query.borough = filters.borough;
+      if (filters.urgency) query.urgency = filters.urgency;
+      
+      let allJobs = await base44.entities.Job.filter(query, '-created_date');
+      
+      // Client-side filtering for pay range
+      if (filters.pay_min) {
+        const minPay = parseFloat(filters.pay_min);
+        allJobs = allJobs.filter(job => job.pay_max >= minPay);
+      }
+      if (filters.pay_max) {
+        const maxPay = parseFloat(filters.pay_max);
+        allJobs = allJobs.filter(job => job.pay_min <= maxPay);
+      }
+      
+      return allJobs;
+    },
+    initialData: []
+  });
+
+  const unlockMutation = useMutation({
+    mutationFn: async (job) => {
+      setIsProcessing(true);
+      
+      // Check if already unlocked
+      const existingUnlock = unlocks.find(u => u.job_id === job.id);
+      if (existingUnlock) {
+        throw new Error("Job already unlocked");
+      }
+
+      // Check points balance
+      if (membership.points_balance < job.unlock_cost_points) {
+        throw new Error("Insufficient points");
+      }
+
+      // Create unlock record
+      const unlock = await base44.entities.Unlock.create({
+        job_id: job.id,
+        job_title: job.title,
+        points_spent: job.unlock_cost_points,
+        method: 'points'
+      });
+
+      // Update membership points balance
+      const newBalance = membership.points_balance - job.unlock_cost_points;
+      await base44.entities.Membership.update(membership.id, {
+        points_balance: newBalance
+      });
+
+      // Create points transaction
+      await base44.entities.PointsTransaction.create({
+        user_email: user.email,
+        amount: -job.unlock_cost_points,
+        type: 'spend',
+        description: `Unlocked: ${job.title}`,
+        related_job_id: job.id,
+        balance_after: newBalance
+      });
+
+      // Update job unlock count
+      await base44.entities.Job.update(job.id, {
+        unlock_count: (job.unlock_count || 0) + 1
+      });
+
+      return unlock;
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries(['my-unlocks']);
+      queryClient.invalidateQueries(['my-membership']);
+      queryClient.invalidateQueries(['jobs']);
+      setShowUnlockModal(false);
+      setSelectedJob(null);
+      toast({
+        title: "Success!",
+        description: "Job unlocked. Contact details are now visible.",
+      });
+    },
+    onError: (error) => {
+      toast({
+        title: "Error",
+        description: error.message || "Failed to unlock job",
+        variant: "destructive"
+      });
+    },
+    onSettled: () => {
+      setIsProcessing(false);
+    }
+  });
+
+  const handleUnlockClick = (job) => {
+    setSelectedJob(job);
+    setShowUnlockModal(true);
+  };
+
+  const handleResetFilters = () => {
+    setFilters({
+      trade: "",
+      borough: "",
+      urgency: "",
+      pay_min: "",
+      pay_max: ""
+    });
+  };
+
+  if (!user) {
+    return (
+      <div className="flex flex-col items-center justify-center min-h-screen p-4">
+        <div className="text-center">
+          <h2 className="text-2xl font-bold mb-4">Sign in to view jobs</h2>
+          <Button onClick={() => base44.auth.redirectToLogin()}>
+            Sign In
+          </Button>
+        </div>
+      </div>
+    );
+  }
+
+  const hasUnlocked = (jobId) => unlocks.some(u => u.job_id === jobId);
+
+  return (
+    <div className="min-h-screen bg-gray-50 py-8 px-4 sm:px-6 lg:px-8">
+      <div className="max-w-7xl mx-auto">
+        <div className="mb-8">
+          <h1 className="text-3xl font-bold text-gray-900 mb-2">Available Jobs</h1>
+          <p className="text-gray-600">
+            {jobs.length} job{jobs.length !== 1 ? 's' : ''} found
+            {membership && ` • ${membership.points_balance} points available`}
+          </p>
+        </div>
+
+        <div className="grid lg:grid-cols-4 gap-6">
+          <div className="lg:col-span-1">
+            <FiltersPanel 
+              filters={filters}
+              onChange={setFilters}
+              onReset={handleResetFilters}
+            />
+          </div>
+
+          <div className="lg:col-span-3">
+            {isLoading ? (
+              <div className="flex items-center justify-center py-12">
+                <Loader2 className="w-8 h-8 animate-spin text-blue-600" />
+              </div>
+            ) : jobs.length === 0 ? (
+              <div className="text-center py-12 bg-white rounded-lg shadow">
+                <p className="text-gray-600 mb-4">No jobs match your filters</p>
+                <Button variant="outline" onClick={handleResetFilters}>
+                  Clear Filters
+                </Button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                {jobs.map((job) => (
+                  <JobCard
+                    key={job.id}
+                    job={job}
+                    onUnlock={handleUnlockClick}
+                    hasUnlocked={hasUnlocked(job.id)}
+                    hasMembership={!!membership}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <UnlockModal
+        job={selectedJob}
+        isOpen={showUnlockModal}
+        onClose={() => {
+          setShowUnlockModal(false);
+          setSelectedJob(null);
+        }}
+        onConfirm={unlockMutation.mutate}
+        pointsBalance={membership?.points_balance || 0}
+        isProcessing={isProcessing}
+      />
+    </div>
+  );
+}import React, { useState, useEffect } from "react";
+import { base44 } from "@/api/base44Client";
+import { useQuery } from "@tanstack/react-query";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { 
+  Wallet,
+  Briefcase,
+  TrendingUp,
+  Calendar,
+  Loader2,
+  Plus,
+  Minus,
+  ArrowUpRight
+} from "lucide-react";
+import { format } from "date-fns";
+import { Link } from "react-router-dom";
+import { createPageUrl } from "@/utils";
+
+export default function Dashboard() {
+  const [user, setUser] = useState(null);
+
+  useEffect(() => {
+    base44.auth.me().then(setUser).catch(() => {
+      base44.auth.redirectToLogin(createPageUrl("Dashboard"));
+    });
+  }, []);
+
+  const { data: membership, isLoading: membershipLoading } = useQuery({
+    queryKey: ['my-membership', user?.email],
+    queryFn: async () => {
+      if (!user?.email) return null;
+      const memberships = await base44.entities.Membership.filter({ created_by: user.email });
+      return memberships.find(m => m.status === 'active') || null;
+    },
+    enabled: !!user?.email,
+    initialData: null
+  });
+
+  const { data: transactions } = useQuery({
+    queryKey: ['my-transactions', user?.email],
+    queryFn: () => base44.entities.PointsTransaction.filter({ user_email: user.email }, '-created_date', 20),
+    enabled: !!user?.email,
+    initialData: []
+  });
+
+  const { data: unlocks } = useQuery({
+    queryKey: ['my-unlocks', user?.email],
+    queryFn: () => base44.entities.Unlock.filter({ created_by: user.email }, '-created_date'),
+    enabled: !!user?.email,
+    initialData: []
+  });
+
+  if (membershipLoading) {
+    return (
+      <div className="flex items-center justify-center min-h-screen">
+        <Loader2 className="w-8 h-8 animate-spin text-blue-600" />
+      </div>
+    );
+  }
+
+  if (!membership) {
+    return (
+      <div className="flex flex-col items-center justify-center min-h-screen p-4">
+        <Card className="max-w-md">
+          <CardHeader>
+            <CardTitle>No Active Membership</CardTitle>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <p className="text-gray-600">
+              You need an active membership to access jobs and unlock leads.
+            </p>
+            <Link to={createPageUrl("MembershipPlans")}>
+              <Button className="w-full">
+                View Membership Plans
+              </Button>
+            </Link>
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
+  const totalSpent = transactions
+    .filter(t => t.type === 'spend')
+    .reduce((sum, t) => sum + Math.abs(t.amount), 0);
+
+  return (
+    <div className="min-h-screen bg-gray-50 py-8 px-4 sm:px-6 lg:px-8">
+      <div className="max-w-7xl mx-auto">
+        <div className="mb-8">
+          <h1 className="text-3xl font-bold text-gray-900 mb-2">Dashboard</h1>
+          <p className="text-gray-600">Welcome back, {user?.full_name || 'Tradesperson'}</p>
+        </div>
+
+        {/* Stats Cards */}
+        <div className="grid md:grid-cols-4 gap-6 mb-8">
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Points Balance</CardTitle>
+              <Wallet className="h-4 w-4 text-blue-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{membership.points_balance}</div>
+              <p className="text-xs text-gray-500 mt-1">Available points</p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Jobs Unlocked</CardTitle>
+              <Briefcase className="h-4 w-4 text-green-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{unlocks.length}</div>
+              <p className="text-xs text-gray-500 mt-1">Total unlocks</p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Points Spent</CardTitle>
+              <TrendingUp className="h-4 w-4 text-orange-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{totalSpent}</div>
+              <p className="text-xs text-gray-500 mt-1">On job unlocks</p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Membership</CardTitle>
+              <Calendar className="h-4 w-4 text-purple-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-lg font-bold">{membership.plan_name}</div>
+              <p className="text-xs text-gray-500 mt-1">
+                Until {format(new Date(membership.end_date), 'MMM d, yyyy')}
+              </p>
+            </CardContent>
+          </Card>
+        </div>
+
+        <div className="grid lg:grid-cols-2 gap-6">
+          {/* Points Wallet */}
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between">
+              <CardTitle>Points Wallet</CardTitle>
+              <Link to={createPageUrl("MembershipPlans")}>
+                <Button variant="outline" size="sm">
+                  Top Up
+                  <ArrowUpRight className="w-4 h-4 ml-2" />
+                </Button>
+              </Link>
+            </CardHeader>
+            <CardContent>
+              <div className="mb-6 p-4 bg-gradient-to-r from-blue-500 to-blue-600 rounded-lg text-white">
+                <p className="text-sm opacity-90 mb-1">Available Points</p>
+                <p className="text-4xl font-bold">{membership.points_balance}</p>
+                <p className="text-sm opacity-90 mt-2">~{Math.floor(membership.points_balance / 20)} job unlocks</p>
+              </div>
+
+              <div className="space-y-3">
+                <h4 className="font-semibold text-sm text-gray-700">Recent Activity</h4>
+                {transactions.slice(0, 5).map((tx) => (
+                  <div key={tx.id} className="flex items-center justify-between py-2 border-b">
+                    <div className="flex items-center gap-3">
+                      <div className={`w-8 h-8 rounded-full flex items-center justify-center ${
+                        tx.type === 'grant' || tx.type === 'purchase' 
+                          ? 'bg-green-100' 
+                          : 'bg-red-100'
+                      }`}>
+                        {tx.type === 'grant' || tx.type === 'purchase' ? (
+                          <Plus className="w-4 h-4 text-green-600" />
+                        ) : (
+                          <Minus className="w-4 h-4 text-red-600" />
+                        )}
+                      </div>
+                      <div>
+                        <p className="text-sm font-medium">{tx.description}</p>
+                        <p className="text-xs text-gray-500">
+                          {format(new Date(tx.created_date), 'MMM d, h:mm a')}
+                        </p>
+                      </div>
+                    </div>
+                    <span className={`font-semibold ${
+                      tx.amount > 0 ? 'text-green-600' : 'text-red-600'
+                    }`}>
+                      {tx.amount > 0 ? '+' : ''}{tx.amount}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </CardContent>
+          </Card>
+
+          {/* Recent Unlocks */}
+          <Card>
+            <CardHeader>
+              <CardTitle>Recent Unlocks</CardTitle>
+            </CardHeader>
+            <CardContent>
+              {unlocks.length === 0 ? (
+                <div className="text-center py-8">
+                  <Briefcase className="w-12 h-12 mx-auto text-gray-300 mb-3" />
+                  <p className="text-gray-600 mb-4">No unlocked jobs yet</p>
+                  <Link to={createPageUrl("Jobs")}>
+                    <Button>Browse Jobs</Button>
+                  </Link>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {unlocks.slice(0, 6).map((unlock) => (
+                    <div key={unlock.id} className="p-3 bg-gray-50 rounded-lg">
+                      <div className="flex items-start justify-between">
+                        <div className="flex-1">
+                          <p className="font-medium text-sm">{unlock.job_title}</p>
+                          <p className="text-xs text-gray-500 mt-1">
+                            {format(new Date(unlock.created_date), 'MMM d, yyyy')}
+                          </p>
+                        </div>
+                        <Badge variant="outline" className="ml-2">
+                          {unlock.points_spent} pts
+                        </Badge>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+        </div>
+
+        {/* Quick Actions */}
+        <div className="mt-8">
+          <Card>
+            <CardHeader>
+              <CardTitle>Quick Actions</CardTitle>
+            </CardHeader>
+            <CardContent>
+import React, { useState, useEffect } from "react";
+import { base44 } from "@/api/base44Client";
+import { useMutation } from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
+import { Label } from "@/components/ui/label";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Loader2, CheckCircle, Plus } from "lucide-react";
+import { useNavigate } from "react-router-dom";
+import { createPageUrl } from "@/utils";
+import { toast } from "@/components/ui/use-toast";
+
+const TRADES = [
+  "plumber",
+  "electrician",
+  "carpenter",
+  "painter",
+  "builder",
+  "roofer",
+  "plasterer",
+  "tiler",
+  "landscaper",
+  "glazier",
+  "locksmith",
+  "hvac"
+];
+
+const URGENCY_LEVELS = [
+  { value: "low", label: "Low - within 2 weeks" },
+  { value: "medium", label: "Medium - within 1 week" },
+  { value: "high", label: "High - within 3 days" },
+  { value: "urgent", label: "Urgent - ASAP" }
+];
+
+export default function PostJob() {
+  const navigate = useNavigate();
+  const [user, setUser] = useState(null);
+  const [isGeneratingSummary, setIsGeneratingSummary] = useState(false);
+  const [formData, setFormData] = useState({
+    title: "",
+    description: "",
+    trade: "",
+    borough: "",
+    postcode: "",
+    address: "",
+    pay_min: "",
+    pay_max: "",
+    urgency: "medium",
+    contact_name: "",
+    contact_phone: "",
+    contact_email: "",
+    unlock_cost_points: 20
+  });
+
+  useEffect(() => {
+    base44.auth.me().then(u => {
+      setUser(u);
+      setFormData(prev => ({ ...prev, contact_email: u.email }));
+    }).catch(() => setUser(null));
+  }, []);
+
+  const createJobMutation = useMutation({
+    mutationFn: async (jobData) => {
+      // Generate AI summary if description exists
+      let aiSummary = "";
+      if (jobData.description) {
+        setIsGeneratingSummary(true);
+        try {
+          const result = await base44.integrations.Core.InvokeLLM({
+            prompt: `Summarize this job description in exactly 20-30 words, focusing on the key work needed: "${jobData.description}"`,
+            response_json_schema: {
+              type: "object",
+              properties: {
+                summary: { type: "string" }
+              }
+            }
+          });
+          aiSummary = result.output?.summary || jobData.title;
+        } catch (error) {
+          console.error("Error generating summary:", error);
+          aiSummary = jobData.title;
+        }
+        setIsGeneratingSummary(false);
+      }
+
+      return await base44.entities.Job.create({
+        ...jobData,
+        ai_summary: aiSummary,
+        status: 'active', // Auto-approve for demo
+        unlock_count: 0
+      });
+    },
+    onSuccess: () => {
+      toast({
+        title: "Job Posted Successfully!",
+        description: "Your job is now visible to tradespeople.",
+      });
+      navigate(createPageUrl("Homepage"));
+    },
+    onError: (error) => {
+      toast({
+        title: "Error",
+        description: "Failed to post job. Please try again.",
+        variant: "destructive"
+      });
+    }
+  });
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    
+    // Validation
+    if (!formData.title || !formData.description || !formData.trade || !formData.borough) {
+      toast({
+        title: "Missing Information",
+        description: "Please fill in all required fields.",
+        variant: "destructive"
+      });
+      return;
+    }
+
+    if (!formData.pay_min || !formData.pay_max) {
+      toast({
+        title: "Missing Information",
+        description: "Please provide a pay range.",
+        variant: "destructive"
+      });
+      return;
+    }
+
+    createJobMutation.mutate(formData);
+  };
+
+  const handleChange = (field, value) => {
+    setFormData(prev => ({ ...prev, [field]: value }));
+  };
+
+  return (
+    <div className="min-h-screen bg-gradient-to-b from-gray-50 to-white py-12 px-4 sm:px-6 lg:px-8">
+      <div className="max-w-3xl mx-auto">
+        <div className="text-center mb-8">
+          <h1 className="text-3xl font-bold text-gray-900 mb-2">Post a Job</h1>
+          <p className="text-gray-600">
+            Connect with qualified tradespeople in your area
+          </p>
+        </div>
+
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2">
+              <Plus className="w-5 h-5" />
+              Job Details
+            </CardTitle>
+          </CardHeader>
+          <CardContent>
+            <form onSubmit={handleSubmit} className="space-y-6">
+              <div className="space-y-2">
+                <Label htmlFor="title">Job Title *</Label>
+                <Input
+                  id="title"
+                  placeholder="e.g., Fix leaking kitchen tap"
+                  value={formData.title}
+                  onChange={(e) => handleChange('title', e.target.value)}
+                  required
+                />
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="description">Full Description *</Label>
+                <Textarea
+                  id="description"
+                  placeholder="Describe the work needed in detail..."
+                  value={formData.description}
+                  onChange={(e) => handleChange('description', e.target.value)}
+                  className="h-32"
+                  required
+                />
+                <p className="text-xs text-gray-500">
+                  Be specific about what needs doing. Good descriptions get better responses.
+                </p>
+              </div>
+
+              <div className="grid md:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label htmlFor="trade">Trade Required *</Label>
+                  <Select
+                    value={formData.trade}
+                    onValueChange={(val) => handleChange('trade', val)}
+                  >
+                    <SelectTrigger id="trade">
+                      <SelectValue placeholder="Select trade" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {TRADES.map(trade => (
+                        <SelectItem key={trade} value={trade}>
+                          {trade.charAt(0).toUpperCase() + trade.slice(1)}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+
+                <div className="space-y-2">
+                  <Label htmlFor="urgency">Urgency *</Label>
+                  <Select
+                    value={formData.urgency}
+                    onValueChange={(val) => handleChange('urgency', val)}
+                  >
+                    <SelectTrigger id="urgency">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {URGENCY_LEVELS.map(level => (
+                        <SelectItem key={level.value} value={level.value}>
+                          {level.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
+
+              <div className="grid md:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label htmlFor="borough">Borough *</Label>
+                  <Input
+                    id="borough"
+                    placeholder="e.g., Hackney"
+                    value={formData.borough}
+                    onChange={(e) => handleChange('borough', e.target.value)}
+                    required
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <Label htmlFor="postcode">Postcode</Label>
+                  <Input
+                    id="postcode"
+                    placeholder="e.g., E8 1DY"
+                    value={formData.postcode}
+                    onChange={(e) => handleChange('postcode', e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <Label htmlFor="address">Full Address (shown after unlock)</Label>
+                <Input
+                  id="address"
+                  placeholder="Full street address"
+                  value={formData.address}
+                  onChange={(e) => handleChange('address', e.target.value)}
+                />
+              </div>
+
+              <div className="grid md:grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <Label htmlFor="pay_min">Minimum Budget (£) *</Label>
+                  <Input
+                    id="pay_min"
+                    type="number"
+                    min="0"
+                    placeholder="100"
+                    value={formData.pay_min}
+                    onChange={(e) => handleChange('pay_min', e.target.value)}
+                    required
+                  />
+                </div>
+
+                <div className="space-y-2">
+                  <Label htmlFor="pay_max">Maximum Budget (£) *</Label>
+                  <Input
+                    id="pay_max"
+                    type="number"
+                    min="0"
+                    placeholder="500"
+                    value={formData.pay_max}
+                    onChange={(e) => handleChange('pay_max', e.target.value)}
+                    required
+                  />
+                </div>
+              </div>
+
+              <div className="border-t pt-6 space-y-4">
+                <h3 className="font-semibold">Contact Information</h3>
+                
+                <div className="space-y-2">
+                  <Label htmlFor="contact_name">Your Name *</Label>
+                  <Input
+                    id="contact_name"
+                    placeholder="Full name"
+                    value={formData.contact_name}
+                    onChange={(e) => handleChange('contact_name', e.target.value)}
+                    required
+                  />
+                </div>
+
+                <div className="grid md:grid-cols-2 gap-4">
+                  <div className="space-y-2">
+                    <Label htmlFor="contact_phone">Phone Number *</Label>
+                    <Input
+                      id="contact_phone"
+                      type="tel"
+                      placeholder="07700 900000"
+                      value={formData.contact_phone}
+                      onChange={(e) => handleChange('contact_phone', e.target.value)}
+                      required
+                    />
+                  </div>
+
+                  <div className="space-y-2">
+                    <Label htmlFor="contact_email">Email</Label>
+                    <Input
+                      id="contact_email"
+                      type="email"
+                      placeholder="your@email.com"
+                      value={formData.contact_email}
+                      onChange={(e) => handleChange('contact_email', e.target.value)}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex gap-3 pt-4">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => navigate(createPageUrl("Homepage"))}
+                  className="flex-1"
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="submit"
+                  disabled={createJobMutation.isPending || isGeneratingSummary}
+                  className="flex-1 bg-blue-600 hover:bg-blue-700"
+                >
+                  {createJobMutation.isPending || isGeneratingSummary ? (
+                    <>
+                      <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                      {isGeneratingSummary ? 'Generating summary...' : 'Posting...'}
+                    </>
+                  ) : (
+                    <>
+                      <CheckCircle className="w-4 h-4 mr-2" />
+                      Post Job
+                    </>
+                  )}
+                </Button>
+              </div>
+            </form>
+          </CardContent>
+        </Card>
+      </div>
+    </div>
+  );
+}import React, { useState, useEffect } from "react";
+import { base44 } from "@/api/base44Client";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { 
+  Shield, 
+  Briefcase, 
+  Users, 
+  TrendingUp,
+  CheckCircle,
+  XCircle,
+  Loader2
+} from "lucide-react";
+import { toast } from "@/components/ui/use-toast";
+import { format } from "date-fns";
+
+export default function AdminPanel() {
+  const queryClient = useQueryClient();
+  const [user, setUser] = useState(null);
+
+  useEffect(() => {
+    base44.auth.me().then(u => {
+      if (u.role !== 'admin') {
+        window.location.href = '/';
+      }
+      setUser(u);
+    }).catch(() => {
+      window.location.href = '/';
+    });
+  }, []);
+
+  const { data: jobs } = useQuery({
+    queryKey: ['admin-jobs'],
+    queryFn: () => base44.entities.Job.list('-created_date'),
+    initialData: []
+  });
+
+  const { data: memberships } = useQuery({
+    queryKey: ['admin-memberships'],
+    queryFn: () => base44.entities.Membership.list('-created_date'),
+    initialData: []
+  });
+
+  const { data: unlocks } = useQuery({
+    queryKey: ['admin-unlocks'],
+    queryFn: () => base44.entities.Unlock.list('-created_date', 50),
+    initialData: []
+  });
+
+  const { data: transactions } = useQuery({
+    queryKey: ['admin-transactions'],
+    queryFn: () => base44.entities.PointsTransaction.list('-created_date', 50),
+    initialData: []
+  });
+
+  const updateJobMutation = useMutation({
+    mutationFn: ({ id, status }) => base44.entities.Job.update(id, { status }),
+    onSuccess: () => {
+      queryClient.invalidateQueries(['admin-jobs']);
+      toast({ title: "Job updated successfully" });
+    }
+  });
+
+  if (!user) {
+    return (
+      <div className="flex items-center justify-center min-h-screen">
+        <Loader2 className="w-8 h-8 animate-spin" />
+      </div>
+    );
+  }
+
+  const stats = {
+    totalJobs: jobs.length,
+    activeJobs: jobs.filter(j => j.status === 'active').length,
+    pendingJobs: jobs.filter(j => j.status === 'pending').length,
+    activeMemberships: memberships.filter(m => m.status === 'active').length,
+    totalUnlocks: unlocks.length,
+    totalRevenue: unlocks.reduce((sum, u) => sum + (u.points_spent || 0), 0)
+  };
+
+  return (
+    <div className="min-h-screen bg-gray-50 py-8 px-4 sm:px-6 lg:px-8">
+      <div className="max-w-7xl mx-auto">
+        <div className="flex items-center gap-3 mb-8">
+          <Shield className="w-8 h-8 text-blue-600" />
+          <div>
+            <h1 className="text-3xl font-bold text-gray-900">Admin Panel</h1>
+            <p className="text-gray-600">Manage jobs, memberships, and analytics</p>
+          </div>
+        </div>
+
+        {/* Stats Overview */}
+        <div className="grid md:grid-cols-4 gap-6 mb-8">
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Total Jobs</CardTitle>
+              <Briefcase className="h-4 w-4 text-blue-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{stats.totalJobs}</div>
+              <p className="text-xs text-gray-500">{stats.pendingJobs} pending review</p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Active Members</CardTitle>
+              <Users className="h-4 w-4 text-green-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{stats.activeMemberships}</div>
+              <p className="text-xs text-gray-500">With active plans</p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Total Unlocks</CardTitle>
+              <TrendingUp className="h-4 w-4 text-purple-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{stats.totalUnlocks}</div>
+              <p className="text-xs text-gray-500">Job unlocks completed</p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Points Revenue</CardTitle>
+              <TrendingUp className="h-4 w-4 text-orange-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{stats.totalRevenue}</div>
+              <p className="text-xs text-gray-500">Points spent on unlocks</p>
+            </CardContent>
+          </Card>
+        </div>
+
+        <Tabs defaultValue="jobs" className="space-y-6">
+          <TabsList>
+            <TabsTrigger value="jobs">Jobs</TabsTrigger>
+            <TabsTrigger value="memberships">Memberships</TabsTrigger>
+            <TabsTrigger value="unlocks">Unlocks</TabsTrigger>
+            <TabsTrigger value="transactions">Transactions</TabsTrigger>
+          </TabsList>
+
+          <TabsContent value="jobs" className="space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle>Job Management</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-3">
+                  {jobs.map(job => (
+                    <div key={job.id} className="p-4 border rounded-lg flex items-start justify-between">
+                      <div className="flex-1">
+                        <div className="flex items-start gap-3">
+                          <Badge className={
+                            job.status === 'active' ? 'bg-green-100 text-green-800' :
+                            job.status === 'pending' ? 'bg-yellow-100 text-yellow-800' :
+                            'bg-gray-100 text-gray-800'
+                          }>
+                            {job.status}
+                          </Badge>
+                          <div>
+                            <h4 className="font-semibold">{job.title}</h4>
+                            <p className="text-sm text-gray-600 mt-1">
+                              {job.trade} • {job.borough} • £{job.pay_min}-£{job.pay_max}
+                            </p>
+                            <p className="text-xs text-gray-500 mt-1">
+                              Posted {format(new Date(job.created_date), 'MMM d, yyyy')} • {job.unlock_count} unlocks
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex gap-2">
+                        {job.status === 'pending' && (
+                          <Button
+                            size="sm"
+                            onClick={() => updateJobMutation.mutate({ id: job.id, status: 'active' })}
+                          >
+                            <CheckCircle className="w-4 h-4 mr-1" />
+                            Approve
+                          </Button>
+                        )}
+                        {job.status !== 'removed' && (
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            onClick={() => updateJobMutation.mutate({ id: job.id, status: 'removed' })}
+                          >
+                            <XCircle className="w-4 h-4 mr-1" />
+                            Remove
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          <TabsContent value="memberships" className="space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle>Active Memberships</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-3">
+                  {memberships.map(membership => (
+                    <div key={membership.id} className="p-4 border rounded-lg">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <p className="font-semibold">{membership.created_by}</p>
+                          <p className="text-sm text-gray-600">
+                            Plan: {membership.plan_name} • Balance: {membership.points_balance} points
+                          </p>
+                          <p className="text-xs text-gray-500">
+                            {format(new Date(membership.start_date), 'MMM d')} - {format(new Date(membership.end_date), 'MMM d, yyyy')}
+                          </p>
+                        </div>
+                        <Badge className={
+                          membership.status === 'active' ? 'bg-green-100 text-green-800' :
+                          'bg-gray-100 text-gray-800'
+                        }>
+                          {membership.status}
+                        </Badge>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          <TabsContent value="unlocks" className="space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle>Recent Unlocks</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-3">
+                  {unlocks.map(unlock => (
+                    <div key={unlock.id} className="p-4 border rounded-lg">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <p className="font-semibold">{unlock.job_title}</p>
+                          <p className="text-sm text-gray-600">
+                            Unlocked by: {unlock.created_by}
+                          </p>
+                          <p className="text-xs text-gray-500">
+                            {format(new Date(unlock.created_date), 'MMM d, yyyy h:mm a')}
+                          </p>
+                        </div>
+                        <Badge variant="outline">
+                          {unlock.points_spent} points
+                        </Badge>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          <TabsContent value="transactions" className="space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle>Recent Transactions</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-3">
+                  {transactions.map(tx => (
+                    <div key={tx.id} className="p-4 border rounded-lg flex items-center justify-between">
+                      <div>
+                        <p className="font-semibold text-sm">{tx.description}</p>
+                        <p className="text-xs text-gray-600">{tx.user_email}</p>
+                        <p className="text-xs text-gray-500">
+                          {format(new Date(tx.created_date), 'MMM d, yyyy h:mm a')}
+                        </p>
+                      </div>
+                      <div className="text-right">
+                        <Badge className={tx.amount > 0 ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'}>
+                          {tx.amount > 0 ? '+' : ''}{tx.amount}
+                        </Badge>
+                        <p className="text-xs text-gray-500 mt-1">{tx.type}</p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+        </Tabs>
+      </div>
+    </div>
+  );
+}import React, { useState, useEffect } from "react";
+import { base44 } from "@/api/base44Client";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { 
+  Shield, 
+  Briefcase, 
+  Users, 
+  TrendingUp,
+  CheckCircle,
+  XCircle,
+  Loader2
+} from "lucide-react";
+import { toast } from "@/components/ui/use-toast";
+import { format } from "date-fns";
+
+export default function AdminPanel() {
+  const queryClient = useQueryClient();
+  const [user, setUser] = useState(null);
+
+  useEffect(() => {
+    base44.auth.me().then(u => {
+      if (u.role !== 'admin') {
+        window.location.href = '/';
+      }
+      setUser(u);
+    }).catch(() => {
+      window.location.href = '/';
+    });
+  }, []);
+
+  const { data: jobs } = useQuery({
+    queryKey: ['admin-jobs'],
+    queryFn: () => base44.entities.Job.list('-created_date'),
+    initialData: []
+  });
+
+  const { data: memberships } = useQuery({
+    queryKey: ['admin-memberships'],
+    queryFn: () => base44.entities.Membership.list('-created_date'),
+    initialData: []
+  });
+
+  const { data: unlocks } = useQuery({
+    queryKey: ['admin-unlocks'],
+    queryFn: () => base44.entities.Unlock.list('-created_date', 50),
+    initialData: []
+  });
+
+  const { data: transactions } = useQuery({
+    queryKey: ['admin-transactions'],
+    queryFn: () => base44.entities.PointsTransaction.list('-created_date', 50),
+    initialData: []
+  });
+
+  const updateJobMutation = useMutation({
+    mutationFn: ({ id, status }) => base44.entities.Job.update(id, { status }),
+    onSuccess: () => {
+      queryClient.invalidateQueries(['admin-jobs']);
+      toast({ title: "Job updated successfully" });
+    }
+  });
+
+  if (!user) {
+    return (
+      <div className="flex items-center justify-center min-h-screen">
+        <Loader2 className="w-8 h-8 animate-spin" />
+      </div>
+    );
+  }
+
+  const stats = {
+    totalJobs: jobs.length,
+    activeJobs: jobs.filter(j => j.status === 'active').length,
+    pendingJobs: jobs.filter(j => j.status === 'pending').length,
+    activeMemberships: memberships.filter(m => m.status === 'active').length,
+    totalUnlocks: unlocks.length,
+    totalRevenue: unlocks.reduce((sum, u) => sum + (u.points_spent || 0), 0)
+  };
+
+  return (
+    <div className="min-h-screen bg-gray-50 py-8 px-4 sm:px-6 lg:px-8">
+      <div className="max-w-7xl mx-auto">
+        <div className="flex items-center gap-3 mb-8">
+          <Shield className="w-8 h-8 text-blue-600" />
+          <div>
+            <h1 className="text-3xl font-bold text-gray-900">Admin Panel</h1>
+            <p className="text-gray-600">Manage jobs, memberships, and analytics</p>
+          </div>
+        </div>
+
+        {/* Stats Overview */}
+        <div className="grid md:grid-cols-4 gap-6 mb-8">
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Total Jobs</CardTitle>
+              <Briefcase className="h-4 w-4 text-blue-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{stats.totalJobs}</div>
+              <p className="text-xs text-gray-500">{stats.pendingJobs} pending review</p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Active Members</CardTitle>
+              <Users className="h-4 w-4 text-green-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{stats.activeMemberships}</div>
+              <p className="text-xs text-gray-500">With active plans</p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Total Unlocks</CardTitle>
+              <TrendingUp className="h-4 w-4 text-purple-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{stats.totalUnlocks}</div>
+              <p className="text-xs text-gray-500">Job unlocks completed</p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Points Revenue</CardTitle>
+              <TrendingUp className="h-4 w-4 text-orange-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{stats.totalRevenue}</div>
+              <p className="text-xs text-gray-500">Points spent on unlocks</p>
+            </CardContent>
+          </Card>
+        </div>
+
+        <Tabs defaultValue="jobs" className="space-y-6">
+          <TabsList>
+            <TabsTrigger value="jobs">Jobs</TabsTrigger>
+            <TabsTrigger value="memberships">Memberships</TabsTrigger>
+            <TabsTrigger value="unlocks">Unlocks</TabsTrigger>
+            <TabsTrigger value="transactions">Transactions</TabsTrigger>
+          </TabsList>
+
+          <TabsContent value="jobs" className="space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle>Job Management</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-3">
+                  {jobs.map(job => (
+                    <div key={job.id} className="p-4 border rounded-lg flex items-start justify-between">
+                      <div className="flex-1">
+                        <div className="flex items-start gap-3">
+                          <Badge className={
+                            job.status === 'active' ? 'bg-green-100 text-green-800' :
+                            job.status === 'pending' ? 'bg-yellow-100 text-yellow-800' :
+                            'bg-gray-100 text-gray-800'
+                          }>
+                            {job.status}
+                          </Badge>
+                          <div>
+                            <h4 className="font-semibold">{job.title}</h4>
+                            <p className="text-sm text-gray-600 mt-1">
+                              {job.trade} • {job.borough} • £{job.pay_min}-£{job.pay_max}
+                            </p>
+                            <p className="text-xs text-gray-500 mt-1">
+                              Posted {format(new Date(job.created_date), 'MMM d, yyyy')} • {job.unlock_count} unlocks
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex gap-2">
+                        {job.status === 'pending' && (
+                          <Button
+                            size="sm"
+                            onClick={() => updateJobMutation.mutate({ id: job.id, status: 'active' })}
+                          >
+                            <CheckCircle className="w-4 h-4 mr-1" />
+                            Approve
+                          </Button>
+                        )}
+                        {job.status !== 'removed' && (
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            onClick={() => updateJobMutation.mutate({ id: job.id, status: 'removed' })}
+                          >
+                            <XCircle className="w-4 h-4 mr-1" />
+                            Remove
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          <TabsContent value="memberships" className="space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle>Active Memberships</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-3">
+                  {memberships.map(membership => (
+                    <div key={membership.id} className="p-4 border rounded-lg">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <p className="font-semibold">{membership.created_by}</p>
+                          <p className="text-sm text-gray-600">
+                            Plan: {membership.plan_name} • Balance: {membership.points_balance} points
+                          </p>
+                          <p className="text-xs text-gray-500">
+                            {format(new Date(membership.start_date), 'MMM d')} - {format(new Date(membership.end_date), 'MMM d, yyyy')}
+                          </p>
+                        </div>
+                        <Badge className={
+                          membership.status === 'active' ? 'bg-green-100 text-green-800' :
+                          'bg-gray-100 text-gray-800'
+                        }>
+                          {membership.status}
+                        </Badge>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          <TabsContent value="unlocks" className="space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle>Recent Unlocks</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-3">
+                  {unlocks.map(unlock => (
+                    <div key={unlock.id} className="p-4 border rounded-lg">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <p className="font-semibold">{unlock.job_title}</p>
+                          <p className="text-sm text-gray-600">
+                            Unlocked by: {unlock.created_by}
+                          </p>
+                          <p className="text-xs text-gray-500">
+                            {format(new Date(unlock.created_date), 'MMM d, yyyy h:mm a')}
+                          </p>
+                        </div>
+                        <Badge variant="outline">
+                          {unlock.points_spent} points
+                        </Badge>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          <TabsContent value="transactions" className="space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle>Recent Transactions</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-3">
+                  {transactions.map(tx => (
+                    <div key={tx.id} className="p-4 border rounded-lg flex items-center justify-between">
+                      <div>
+                        <p className="font-semibold text-sm">{tx.description}</p>
+                        <p className="text-xs text-gray-600">{tx.user_email}</p>
+                        <p className="text-xs text-gray-500">
+                          {format(new Date(tx.created_date), 'MMM d, yyyy h:mm a')}
+                        </p>
+                      </div>
+                      <div className="text-right">
+                        <Badge className={tx.amount > 0 ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'}>
+                          {tx.amount > 0 ? '+' : ''}{tx.amount}
+                        </Badge>
+                        <p className="text-xs text-gray-500 mt-1">{tx.type}</p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+        </Tabs>
+      </div>
+    </div>
+  );
+}import React, { useState, useEffect } from "react";
+import { base44 } from "@/api/base44Client";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { 
+  Shield, 
+  Briefcase, 
+  Users, 
+  TrendingUp,
+  CheckCircle,
+  XCircle,
+  Loader2
+} from "lucide-react";
+import { toast } from "@/components/ui/use-toast";
+import { format } from "date-fns";
+
+export default function AdminPanel() {
+  const queryClient = useQueryClient();
+  const [user, setUser] = useState(null);
+
+  useEffect(() => {
+    base44.auth.me().then(u => {
+      if (u.role !== 'admin') {
+        window.location.href = '/';
+      }
+      setUser(u);
+    }).catch(() => {
+      window.location.href = '/';
+    });
+  }, []);
+
+  const { data: jobs } = useQuery({
+    queryKey: ['admin-jobs'],
+    queryFn: () => base44.entities.Job.list('-created_date'),
+    initialData: []
+  });
+
+  const { data: memberships } = useQuery({
+    queryKey: ['admin-memberships'],
+    queryFn: () => base44.entities.Membership.list('-created_date'),
+    initialData: []
+  });
+
+  const { data: unlocks } = useQuery({
+    queryKey: ['admin-unlocks'],
+    queryFn: () => base44.entities.Unlock.list('-created_date', 50),
+    initialData: []
+  });
+
+  const { data: transactions } = useQuery({
+    queryKey: ['admin-transactions'],
+    queryFn: () => base44.entities.PointsTransaction.list('-created_date', 50),
+    initialData: []
+  });
+
+  const updateJobMutation = useMutation({
+    mutationFn: ({ id, status }) => base44.entities.Job.update(id, { status }),
+    onSuccess: () => {
+      queryClient.invalidateQueries(['admin-jobs']);
+      toast({ title: "Job updated successfully" });
+    }
+  });
+
+  if (!user) {
+    return (
+      <div className="flex items-center justify-center min-h-screen">
+        <Loader2 className="w-8 h-8 animate-spin" />
+      </div>
+    );
+  }
+
+  const stats = {
+    totalJobs: jobs.length,
+    activeJobs: jobs.filter(j => j.status === 'active').length,
+    pendingJobs: jobs.filter(j => j.status === 'pending').length,
+    activeMemberships: memberships.filter(m => m.status === 'active').length,
+    totalUnlocks: unlocks.length,
+    totalRevenue: unlocks.reduce((sum, u) => sum + (u.points_spent || 0), 0)
+  };
+
+  return (
+    <div className="min-h-screen bg-gray-50 py-8 px-4 sm:px-6 lg:px-8">
+      <div className="max-w-7xl mx-auto">
+        <div className="flex items-center gap-3 mb-8">
+          <Shield className="w-8 h-8 text-blue-600" />
+          <div>
+            <h1 className="text-3xl font-bold text-gray-900">Admin Panel</h1>
+            <p className="text-gray-600">Manage jobs, memberships, and analytics</p>
+          </div>
+        </div>
+
+        {/* Stats Overview */}
+        <div className="grid md:grid-cols-4 gap-6 mb-8">
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Total Jobs</CardTitle>
+              <Briefcase className="h-4 w-4 text-blue-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{stats.totalJobs}</div>
+              <p className="text-xs text-gray-500">{stats.pendingJobs} pending review</p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Active Members</CardTitle>
+              <Users className="h-4 w-4 text-green-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{stats.activeMemberships}</div>
+              <p className="text-xs text-gray-500">With active plans</p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Total Unlocks</CardTitle>
+              <TrendingUp className="h-4 w-4 text-purple-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{stats.totalUnlocks}</div>
+              <p className="text-xs text-gray-500">Job unlocks completed</p>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
+              <CardTitle className="text-sm font-medium">Points Revenue</CardTitle>
+              <TrendingUp className="h-4 w-4 text-orange-600" />
+            </CardHeader>
+            <CardContent>
+              <div className="text-2xl font-bold">{stats.totalRevenue}</div>
+              <p className="text-xs text-gray-500">Points spent on unlocks</p>
+            </CardContent>
+          </Card>
+        </div>
+
+        <Tabs defaultValue="jobs" className="space-y-6">
+          <TabsList>
+            <TabsTrigger value="jobs">Jobs</TabsTrigger>
+            <TabsTrigger value="memberships">Memberships</TabsTrigger>
+            <TabsTrigger value="unlocks">Unlocks</TabsTrigger>
+            <TabsTrigger value="transactions">Transactions</TabsTrigger>
+          </TabsList>
+
+          <TabsContent value="jobs" className="space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle>Job Management</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-3">
+                  {jobs.map(job => (
+                    <div key={job.id} className="p-4 border rounded-lg flex items-start justify-between">
+                      <div className="flex-1">
+                        <div className="flex items-start gap-3">
+                          <Badge className={
+                            job.status === 'active' ? 'bg-green-100 text-green-800' :
+                            job.status === 'pending' ? 'bg-yellow-100 text-yellow-800' :
+                            'bg-gray-100 text-gray-800'
+                          }>
+                            {job.status}
+                          </Badge>
+                          <div>
+                            <h4 className="font-semibold">{job.title}</h4>
+                            <p className="text-sm text-gray-600 mt-1">
+                              {job.trade} • {job.borough} • £{job.pay_min}-£{job.pay_max}
+                            </p>
+                            <p className="text-xs text-gray-500 mt-1">
+                              Posted {format(new Date(job.created_date), 'MMM d, yyyy')} • {job.unlock_count} unlocks
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex gap-2">
+                        {job.status === 'pending' && (
+                          <Button
+                            size="sm"
+                            onClick={() => updateJobMutation.mutate({ id: job.id, status: 'active' })}
+                          >
+                            <CheckCircle className="w-4 h-4 mr-1" />
+                            Approve
+                          </Button>
+                        )}
+                        {job.status !== 'removed' && (
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            onClick={() => updateJobMutation.mutate({ id: job.id, status: 'removed' })}
+                          >
+                            <XCircle className="w-4 h-4 mr-1" />
+                            Remove
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          <TabsContent value="memberships" className="space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle>Active Memberships</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-3">
+                  {memberships.map(membership => (
+                    <div key={membership.id} className="p-4 border rounded-lg">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <p className="font-semibold">{membership.created_by}</p>
+                          <p className="text-sm text-gray-600">
+                            Plan: {membership.plan_name} • Balance: {membership.points_balance} points
+                          </p>
+                          <p className="text-xs text-gray-500">
+                            {format(new Date(membership.start_date), 'MMM d')} - {format(new Date(membership.end_date), 'MMM d, yyyy')}
+                          </p>
+                        </div>
+                        <Badge className={
+                          membership.status === 'active' ? 'bg-green-100 text-green-800' :
+                          'bg-gray-100 text-gray-800'
+                        }>
+                          {membership.status}
+                        </Badge>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          <TabsContent value="unlocks" className="space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle>Recent Unlocks</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-3">
+                  {unlocks.map(unlock => (
+                    <div key={unlock.id} className="p-4 border rounded-lg">
+                      <div className="flex items-center justify-between">
+                        <div>
+                          <p className="font-semibold">{unlock.job_title}</p>
+                          <p className="text-sm text-gray-600">
+                            Unlocked by: {unlock.created_by}
+                          </p>
+                          <p className="text-xs text-gray-500">
+                            {format(new Date(unlock.created_date), 'MMM d, yyyy h:mm a')}
+                          </p>
+                        </div>
+                        <Badge variant="outline">
+                          {unlock.points_spent} points
+                        </Badge>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+
+          <TabsContent value="transactions" className="space-y-4">
+            <Card>
+              <CardHeader>
+                <CardTitle>Recent Transactions</CardTitle>
+              </CardHeader>
+              <CardContent>
+                <div className="space-y-3">
+                  {transactions.map(tx => (
+                    <div key={tx.id} className="p-4 border rounded-lg flex items-center justify-between">
+                      <div>
+                        <p className="font-semibold text-sm">{tx.description}</p>
+                        <p className="text-xs text-gray-600">{tx.user_email}</p>
+                        <p className="text-xs text-gray-500">
+                          {format(new Date(tx.created_date), 'MMM d, yyyy h:mm a')}
+                        </p>
+                      </div>
+                      <div className="text-right">
+                        <Badge className={tx.amount > 0 ? 'bg-green-100 text-green-800' : 'bg-red-100 text-red-800'}>
+                          {tx.amount > 0 ? '+' : ''}{tx.amount}
+                        </Badge>
+                        <p className="text-xs text-gray-500 mt-1">{tx.type}</p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </CardContent>
+            </Card>
+          </TabsContent>
+        </Tabs>
+      </div>
+    </div>
+  );
+}import { Button } from "@/components/ui/button";
+import { 
+  MapPin, 
+  PoundSterling, 
+  Calendar, 
+  Lock,
+  Unlock as UnlockIcon,
+  AlertCircle 
+} from "lucide-react";
+import { format } from "date-fns";
+
+export default function JobCard({ job, onUnlock, hasUnlocked, hasMembership, className = "" }) {
+  const urgencyColors = {
+    low: "bg-gray-100 text-gray-800 border-gray-200",
+    medium: "bg-blue-100 text-blue-800 border-blue-200",
+    high: "bg-orange-100 text-orange-800 border-orange-200",
+    urgent: "bg-red-100 text-red-800 border-red-200"
+  };
+
+  const tradeColors = {
+    plumber: "bg-blue-50 text-blue-700",
+    electrician: "bg-yellow-50 text-yellow-700",
+    carpenter: "bg-amber-50 text-amber-700",
+    painter: "bg-purple-50 text-purple-700",
+    builder: "bg-gray-50 text-gray-700",
+    roofer: "bg-slate-50 text-slate-700",
+    plasterer: "bg-teal-50 text-teal-700",
+    tiler: "bg-cyan-50 text-cyan-700",
+    landscaper: "bg-green-50 text-green-700",
+    glazier: "bg-indigo-50 text-indigo-700",
+    locksmith: "bg-red-50 text-red-700",
+    hvac: "bg-orange-50 text-orange-700"
+  };
+
+  return (
+    <Card className={`hover:shadow-lg transition-all duration-200 ${className}`}>
+      <CardContent className="p-6">
+        <div className="flex justify-between items-start mb-3">
+          <div className="flex-1">
+            <h3 className="text-lg font-semibold text-gray-900 mb-2">
+              {job.title}
+            </h3>
+            <div className="flex flex-wrap gap-2 mb-3">
+              <Badge className={tradeColors[job.trade] || "bg-gray-50"}>
+                {job.trade}
+              </Badge>
+              <Badge variant="outline" className={urgencyColors[job.urgency]}>
+                {job.urgency} priority
+              </Badge>
+            </div>
+          </div>
+          {hasUnlocked && (
+            <Badge className="bg-green-100 text-green-800 border-green-200">
+              <UnlockIcon className="w-3 h-3 mr-1" />
+              Unlocked
+            </Badge>
+          )}
+        </div>
+
+        <p className="text-gray-600 text-sm mb-4 line-clamp-2">
+          {job.ai_summary || job.description}
+        </p>
+
+        <div className="space-y-2 mb-4">
+          <div className="flex items-center gap-2 text-sm text-gray-600">
+            <MapPin className="w-4 h-4" />
+            <span>{job.borough}{job.postcode ? `, ${job.postcode.substring(0, 4)}` : ''}</span>
+          </div>
+          <div className="flex items-center gap-2 text-sm text-gray-600">
+            <PoundSterling className="w-4 h-4" />
+            <span>£{job.pay_min} - £{job.pay_max}</span>
+          </div>
+          <div className="flex items-center gap-2 text-sm text-gray-600">
+            <Calendar className="w-4 h-4" />
+            <span>Posted {format(new Date(job.created_date), 'MMM d, yyyy')}</span>
+          </div>
+        </div>
+
+        {!hasUnlocked && (
+          <>
+            {hasMembership ? (
+              <Button 
+                onClick={() => onUnlock(job)}
+                className="w-full bg-blue-600 hover:bg-blue-700"
+              >
+                <Lock className="w-4 h-4 mr-2" />
+                Unlock for {job.unlock_cost_points} points
+              </Button>
+            ) : (
+              <Button 
+                disabled
+                className="w-full"
+                variant="outline"
+              >
+                <AlertCircle className="w-4 h-4 mr-2" />
+                Membership required
+              </Button>
+            )}
+          </>
+        )}
+
+        {hasUnlocked && (
+          <div className="mt-4 p-4 bg-green-50 rounded-lg border border-green-200">
+            <h4 className="font-semibold text-green-900 mb-2">Contact Details:</h4>
+            <div className="space-y-1 text-sm">
+              {job.contact_name && (
+                <p><span className="font-medium">Name:</span> {job.contact_name}</p>
+              )}
+              {job.contact_phone && (
+                <p><span className="font-medium">Phone:</span> {job.contact_phone}</p>
+              )}
+              {job.contact_email && (
+                <p><span className="font-medium">Email:</span> {job.contact_email}</p>
+              )}
+              {job.address && (
+                <p><span className="font-medium">Address:</span> {job.address}</p>
+              )}
+            </div>
+            <div className="mt-3 p-3 bg-white rounded border border-green-200">
+              <p className="text-sm text-gray-700">{job.description}</p>
+            </div>
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
+}import React from "react";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogDescription,
+  DialogFooter,
+} from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Coins, AlertCircle, CheckCircle, Loader2 } from "lucide-react";
+
+export default function UnlockModal({ 
+  job, 
+  isOpen, 
+  onClose, 
+  onConfirm, 
+  pointsBalance,
+  isProcessing 
+}) {
+  if (!job) return null;
+
+  const hasEnoughPoints = pointsBalance >= job.unlock_cost_points;
+
+  return (
+    <Dialog open={isOpen} onOpenChange={onClose}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2">
+            <Coins className="w-5 h-5 text-blue-600" />
+            Unlock Job Details
+          </DialogTitle>
+          <DialogDescription>
+            Review the unlock details before confirming
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="space-y-4">
+          <div className="p-4 bg-gray-50 rounded-lg">
+            <h4 className="font-semibold text-gray-900 mb-2">{job.title}</h4>
+            <div className="space-y-1 text-sm text-gray-600">
+              <p>Trade: <span className="font-medium">{job.trade}</span></p>
+              <p>Location: <span className="font-medium">{job.borough}</span></p>
+              <p>Pay: <span className="font-medium">£{job.pay_min} - £{job.pay_max}</span></p>
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between p-4 bg-blue-50 rounded-lg border border-blue-200">
+            <div>
+              <p className="text-sm text-gray-600">Cost to unlock</p>
+              <p className="text-2xl font-bold text-blue-900">{job.unlock_cost_points} points</p>
+            </div>
+            <div className="text-right">
+              <p className="text-sm text-gray-600">Your balance</p>
+              <p className={`text-2xl font-bold ${hasEnoughPoints ? 'text-green-600' : 'text-red-600'}`}>
+                {pointsBalance} points
+              </p>
+            </div>
+          </div>
+
+          {!hasEnoughPoints && (
+            <Alert variant="destructive">
+              <AlertCircle className="h-4 w-4" />
+              <AlertDescription>
+                You don't have enough points. Top up or upgrade your plan to continue.
+              </AlertDescription>
+            </Alert>
+          )}
+
+          {hasEnoughPoints && (
+            <Alert className="bg-green-50 border-green-200 text-green-900">
+              <CheckCircle className="h-4 w-4" />
+              <AlertDescription>
+                After unlocking, you'll see the full contact details and job description.
+              </AlertDescription>
+            </Alert>
+          )}
+        </div>
+
+        <DialogFooter className="gap-2">
+          <Button
+            variant="outline"
+            onClick={onClose}
+            disabled={isProcessing}
+          >
+            Cancel
+          </Button>
+          <Button
+            onClick={() => onConfirm(job)}
+            disabled={!hasEnoughPoints || isProcessing}
+            className="bg-blue-600 hover:bg-blue-700"
+          >
+            {isProcessing ? (
+              <>
+                <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                Unlocking...
+              </>
+            ) : (
+              <>
+                <CheckCircle className="w-4 h-4 mr-2" />
+                Confirm Unlock
+              </>
+            )}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}import React from "react";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Label } from "@/components/ui/label";
+import { Input } from "@/components/ui/input";
+import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Filter, X } from "lucide-react";
+
+const TRADES = [
+  "plumber",
+  "electrician", 
+  "carpenter",
+  "painter",
+  "builder",
+  "roofer",
+  "plasterer",
+  "tiler",
+  "landscaper",
+  "glazier",
+  "locksmith",
+  "hvac"
+];
+
+const URGENCY_LEVELS = ["low", "medium", "high", "urgent"];
+
+export default function FiltersPanel({ filters, onChange, onReset }) {
+  return (
+    <Card className="sticky top-4">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2">
+          <Filter className="w-5 h-5" />
+          Filter Jobs
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="space-y-2">
+          <Label htmlFor="trade">Trade</Label>
+          <Select 
+            value={filters.trade || "all"} 
+            onValueChange={(val) => onChange({ ...filters, trade: val === "all" ? "" : val })}
+          >
+            <SelectTrigger id="trade">
+              <SelectValue placeholder="All trades" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All trades</SelectItem>
+              {TRADES.map(trade => (
+                <SelectItem key={trade} value={trade}>
+                  {trade.charAt(0).toUpperCase() + trade.slice(1)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="space-y-2">
+          <Label htmlFor="borough">Borough</Label>
+          <Input
+            id="borough"
+            placeholder="e.g., Hackney"
+            value={filters.borough || ""}
+            onChange={(e) => onChange({ ...filters, borough: e.target.value })}
+          />
+        </div>
+
+        <div className="space-y-2">
+          <Label htmlFor="urgency">Urgency</Label>
+          <Select 
+            value={filters.urgency || "all"} 
+            onValueChange={(val) => onChange({ ...filters, urgency: val === "all" ? "" : val })}
+          >
+            <SelectTrigger id="urgency">
+              <SelectValue placeholder="Any urgency" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">Any urgency</SelectItem>
+              {URGENCY_LEVELS.map(level => (
+                <SelectItem key={level} value={level}>
+                  {level.charAt(0).toUpperCase() + level.slice(1)}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3">
+          <div className="space-y-2">
+            <Label htmlFor="payMin">Min Pay (£)</Label>
+            <Input
+              id="payMin"
+              type="number"
+              placeholder="0"
+              value={filters.pay_min || ""}
+              onChange={(e) => onChange({ ...filters, pay_min: e.target.value })}
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="payMax">Max Pay (£)</Label>
+            <Input
+              id="payMax"
+              type="number"
+              placeholder="10000"
+              value={filters.pay_max || ""}
+              onChange={(e) => onChange({ ...filters, pay_max: e.target.value })}
+            />
+          </div>
+        </div>
+
+        <Button 
+          variant="outline" 
+          className="w-full" 
+          onClick={onReset}
+        >
+          <X className="w-4 h-4 mr-2" />
+          Reset Filters
+        </Button>
+      </CardContent>
+    </Card>
+  );
+}{
+  "name": "Job",
+  "type": "object",
+  "properties": {
+    "title": {
+      "type": "string",
+      "description": "Job title"
+    },
+    "description": {
+      "type": "string",
+      "description": "Full job description from consumer"
+    },
+    "ai_summary": {
+      "type": "string",
+      "description": "AI-generated short summary (20-30 words)"
+    },
+    "trade": {
+      "type": "string",
+      "enum": [
+        "plumber",
+        "electrician",
+        "carpenter",
+        "painter",
+        "builder",
+        "roofer",
+        "plasterer",
+        "tiler",
+        "landscaper",
+        "glazier",
+        "locksmith",
+        "hvac"
+      ],
+      "description": "Required trade"
+    },
+    "borough": {
+      "type": "string",
+      "description": "London borough or area"
+    },
+    "postcode": {
+      "type": "string",
+      "description": "Full or partial postcode"
+    },
+    "address": {
+      "type": "string",
+      "description": "Optional full address (shown after unlock)"
+    },
+    "pay_min": {
+      "type": "number",
+      "description": "Minimum expected pay in GBP"
+    },
+    "pay_max": {
+      "type": "number",
+      "description": "Maximum expected pay in GBP"
+    },
+    "unlock_cost_points": {
+      "type": "number",
+      "default": 20,
+      "description": "Points required to unlock full details"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "active",
+        "filled",
+        "removed"
+      ],
+      "default": "pending",
+      "description": "Job status"
+    },
+    "urgency": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "urgent"
+      ],
+      "default": "medium"
+    },
+    "contact_name": {
+      "type": "string",
+      "description": "Contact person name (shown after unlock)"
+    },
+    "contact_phone": {
+      "type": "string",
+      "description": "Contact phone (shown after unlock)"
+    },
+    "contact_email": {
+      "type": "string",
+      "description": "Contact email (shown after unlock)"
+    },
+    "unlock_count": {
+      "type": "number",
+      "default": 0,
+      "description": "Number of times unlocked"
+    }
+  },
+  "required": [
+    "title",
+    "description",
+    "trade",
+    "borough",
+    "pay_min",
+    "pay_max"
+  ]
+}{
+  "name": "Job",
+  "type": "object",
+  "properties": {
+    "title": {
+      "type": "string",
+      "description": "Job title"
+    },
+    "description": {
+      "type": "string",
+      "description": "Full job description from consumer"
+    },
+    "ai_summary": {
+      "type": "string",
+      "description": "AI-generated short summary (20-30 words)"
+    },
+    "trade": {
+      "type": "string",
+      "enum": [
+        "plumber",
+        "electrician",
+        "carpenter",
+        "painter",
+        "builder",
+        "roofer",
+        "plasterer",
+        "tiler",
+        "landscaper",
+        "glazier",
+        "locksmith",
+        "hvac"
+      ],
+      "description": "Required trade"
+    },
+    "borough": {
+      "type": "string",
+      "description": "London borough or area"
+    },
+    "postcode": {
+      "type": "string",
+      "description": "Full or partial postcode"
+    },
+    "address": {
+      "type": "string",
+      "description": "Optional full address (shown after unlock)"
+    },
+    "pay_min": {
+      "type": "number",
+      "description": "Minimum expected pay in GBP"
+    },
+    "pay_max": {
+      "type": "number",
+      "description": "Maximum expected pay in GBP"
+    },
+    "unlock_cost_points": {
+      "type": "number",
+      "default": 20,
+      "description": "Points required to unlock full details"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "active",
+        "filled",
+        "removed"
+      ],
+      "default": "pending",
+      "description": "Job status"
+    },
+    "urgency": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "urgent"
+      ],
+      "default": "medium"
+    },
+    "contact_name": {
+      "type": "string",
+      "description": "Contact person name (shown after unlock)"
+    },
+    "contact_phone": {
+      "type": "string",
+      "description": "Contact phone (shown after unlock)"
+    },
+    "contact_email": {
+      "type": "string",
+      "description": "Contact email (shown after unlock)"
+    },
+    "unlock_count": {
+      "type": "number",
+      "default": 0,
+      "description": "Number of times unlocked"
+    }
+  },
+  "required": [
+    "title",
+    "description",
+    "trade",
+    "borough",
+    "pay_min",
+    "pay_max"
+  ]
+}{
+  "name": "Job",
+  "type": "object",
+  "properties": {
+    "title": {
+      "type": "string",
+      "description": "Job title"
+    },
+    "description": {
+      "type": "string",
+      "description": "Full job description from consumer"
+    },
+    "ai_summary": {
+      "type": "string",
+      "description": "AI-generated short summary (20-30 words)"
+    },
+    "trade": {
+      "type": "string",
+      "enum": [
+        "plumber",
+        "electrician",
+        "carpenter",
+        "painter",
+        "builder",
+        "roofer",
+        "plasterer",
+        "tiler",
+        "landscaper",
+        "glazier",
+        "locksmith",
+        "hvac"
+      ],
+      "description": "Required trade"
+    },
+    "borough": {
+      "type": "string",
+      "description": "London borough or area"
+    },
+    "postcode": {
+      "type": "string",
+      "description": "Full or partial postcode"
+    },
+    "address": {
+      "type": "string",
+      "description": "Optional full address (shown after unlock)"
+    },
+    "pay_min": {
+      "type": "number",
+      "description": "Minimum expected pay in GBP"
+    },
+    "pay_max": {
+      "type": "number",
+      "description": "Maximum expected pay in GBP"
+    },
+    "unlock_cost_points": {
+      "type": "number",
+      "default": 20,
+      "description": "Points required to unlock full details"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "active",
+        "filled",
+        "removed"
+      ],
+      "default": "pending",
+      "description": "Job status"
+    },
+    "urgency": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "urgent"
+      ],
+      "default": "medium"
+    },
+    "contact_name": {
+      "type": "string",
+      "description": "Contact person name (shown after unlock)"
+    },
+    "contact_phone": {
+      "type": "string",
+      "description": "Contact phone (shown after unlock)"
+    },
+    "contact_email": {
+      "type": "string",
+      "description": "Contact email (shown after unlock)"
+    },
+    "unlock_count": {
+      "type": "number",
+      "default": 0,
+      "description": "Number of times unlocked"
+    }
+  },
+  "required": [
+    "title",
+    "description",
+    "trade",
+    "borough",
+    "pay_min",
+    "pay_max"
+  ]
+}{
+  "name": "Job",
+  "type": "object",
+  "properties": {
+    "title": {
+      "type": "string",
+      "description": "Job title"
+    },
+    "description": {
+      "type": "string",
+      "description": "Full job description from consumer"
+    },
+    "ai_summary": {
+      "type": "string",
+      "description": "AI-generated short summary (20-30 words)"
+    },
+    "trade": {
+      "type": "string",
+      "enum": [
+        "plumber",
+        "electrician",
+        "carpenter",
+        "painter",
+        "builder",
+        "roofer",
+        "plasterer",
+        "tiler",
+        "landscaper",
+        "glazier",
+        "locksmith",
+        "hvac"
+      ],
+      "description": "Required trade"
+    },
+    "borough": {
+      "type": "string",
+      "description": "London borough or area"
+    },
+    "postcode": {
+      "type": "string",
+      "description": "Full or partial postcode"
+    },
+    "address": {
+      "type": "string",
+      "description": "Optional full address (shown after unlock)"
+    },
+    "pay_min": {
+      "type": "number",
+      "description": "Minimum expected pay in GBP"
+    },
+    "pay_max": {
+      "type": "number",
+      "description": "Maximum expected pay in GBP"
+    },
+    "unlock_cost_points": {
+      "type": "number",
+      "default": 20,
+      "description": "Points required to unlock full details"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "active",
+        "filled",
+        "removed"
+      ],
+      "default": "pending",
+      "description": "Job status"
+    },
+    "urgency": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "urgent"
+      ],
+      "default": "medium"
+    },
+    "contact_name": {
+      "type": "string",
+      "description": "Contact person name (shown after unlock)"
+    },
+    "contact_phone": {
+      "type": "string",
+      "description": "Contact phone (shown after unlock)"
+    },
+    "contact_email": {
+      "type": "string",
+      "description": "Contact email (shown after unlock)"
+    },
+    "unlock_count": {
+      "type": "number",
+      "default": 0,
+      "description": "Number of times unlocked"
+    }
+  },
+  "required": [
+    "title",
+    "description",
+    "trade",
+    "borough",
+    "pay_min",
+    "pay_max"
+  ]
+}{
+  "name": "Job",
+  "type": "object",
+  "properties": {
+    "title": {
+      "type": "string",
+      "description": "Job title"
+    },
+    "description": {
+      "type": "string",
+      "description": "Full job description from consumer"
+    },
+    "ai_summary": {
+      "type": "string",
+      "description": "AI-generated short summary (20-30 words)"
+    },
+    "trade": {
+      "type": "string",
+      "enum": [
+        "plumber",
+        "electrician",
+        "carpenter",
+        "painter",
+        "builder",
+        "roofer",
+        "plasterer",
+        "tiler",
+        "landscaper",
+        "glazier",
+        "locksmith",
+        "hvac"
+      ],
+      "description": "Required trade"
+    },
+    "borough": {
+      "type": "string",
+      "description": "London borough or area"
+    },
+    "postcode": {
+      "type": "string",
+      "description": "Full or partial postcode"
+    },
+    "address": {
+      "type": "string",
+      "description": "Optional full address (shown after unlock)"
+    },
+    "pay_min": {
+      "type": "number",
+      "description": "Minimum expected pay in GBP"
+    },
+    "pay_max": {
+      "type": "number",
+      "description": "Maximum expected pay in GBP"
+    },
+    "unlock_cost_points": {
+      "type": "number",
+      "default": 20,
+      "description": "Points required to unlock full details"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "active",
+        "filled",
+        "removed"
+      ],
+      "default": "pending",
+      "description": "Job status"
+    },
+    "urgency": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "urgent"
+      ],
+      "default": "medium"
+    },
+    "contact_name": {
+      "type": "string",
+      "description": "Contact person name (shown after unlock)"
+    },
+    "contact_phone": {
+      "type": "string",
+      "description": "Contact phone (shown after unlock)"
+    },
+    "contact_email": {
+      "type": "string",
+      "description": "Contact email (shown after unlock)"
+    },
+    "unlock_count": {
+      "type": "number",
+      "default": 0,
+      "description": "Number of times unlocked"
+    }
+  },
+  "required": [
+    "title",
+    "description",
+    "trade",
+    "borough",
+    "pay_min",
+    "pay_max"
+  ]
+}{
+  "name": "Job",
+  "type": "object",
+  "properties": {
+    "title": {
+      "type": "string",
+      "description": "Job title"
+    },
+    "description": {
+      "type": "string",
+      "description": "Full job description from consumer"
+    },
+    "ai_summary": {
+      "type": "string",
+      "description": "AI-generated short summary (20-30 words)"
+    },
+    "trade": {
+      "type": "string",
+      "enum": [
+        "plumber",
+        "electrician",
+        "carpenter",
+        "painter",
+        "builder",
+        "roofer",
+        "plasterer",
+        "tiler",
+        "landscaper",
+        "glazier",
+        "locksmith",
+        "hvac"
+      ],
+      "description": "Required trade"
+    },
+    "borough": {
+      "type": "string",
+      "description": "London borough or area"
+    },
+    "postcode": {
+      "type": "string",
+      "description": "Full or partial postcode"
+    },
+    "address": {
+      "type": "string",
+      "description": "Optional full address (shown after unlock)"
+    },
+    "pay_min": {
+      "type": "number",
+      "description": "Minimum expected pay in GBP"
+    },
+    "pay_max": {
+      "type": "number",
+      "description": "Maximum expected pay in GBP"
+    },
+    "unlock_cost_points": {
+      "type": "number",
+      "default": 20,
+      "description": "Points required to unlock full details"
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "active",
+        "filled",
+        "removed"
+      ],
+      "default": "pending",
+      "description": "Job status"
+    },
+    "urgency": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "urgent"
+      ],
+      "default": "medium"
+    },
+    "contact_name": {
+      "type": "string",
+      "description": "Contact person name (shown after unlock)"
+    },
+    "contact_phone": {
+      "type": "string",
+      "description": "Contact phone (shown after unlock)"
+    },
+    "contact_email": {
+      "type": "string",
+      "description": "Contact email (shown after unlock)"
+    },
+    "unlock_count": {
+      "type": "number",
+      "default": 0,
+      "description": "Number of times unlocked"
+    }
+  },
+  "required": [
+    "title",
+    "description",
+    "trade",
+    "borough",
+    "pay_min",
+    "pay_max"
+  ]
+}import React from "react";
+import { Link, useLocation } from "react-router-dom";
+import { createPageUrl } from "@/utils";
+import { base44 } from "@/api/base44Client";
+import { 
+  Home, 
+  Briefcase, 
+  Plus, 
+  Settings, 
+  LogOut, 
+  Menu,
+  CreditCard,
+  Shield,
+  LayoutDashboard
+} from "lucide-react";
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarHeader,
+  SidebarFooter,
+  SidebarProvider,
+  SidebarTrigger,
+} from "@/components/ui/sidebar";
+import { Button } from "@/components/ui/button";
+import { useQuery } from "@tanstack/react-query";
+
+export default function Layout({ children, currentPageName }) {
+  const location = useLocation();
+  const [user, setUser] = React.useState(null);
+
+  React.useEffect(() => {
+    base44.auth.me().then(setUser).catch(() => setUser(null));
+  }, []);
+
+  const { data: membership } = useQuery({
+    queryKey: ['my-membership', user?.email],
+    queryFn: async () => {
+      if (!user?.email) return null;
+      const memberships = await base44.entities.Membership.filter({ created_by: user.email });
+      return memberships.find(m => m.status === 'active') || null;
+    },
+    enabled: !!user?.email,
+    initialData: null
+  });
+
+  const isTradesperson = user?.role === 'user';
+  const isAdmin = user?.role === 'admin';
+  const isConsumer = !isTradesperson && !isAdmin && !!user;
+
+  const navigationItems = React.useMemo(() => {
+    const items = [
+      { title: "Home", url: createPageUrl("Homepage"), icon: Home, roles: ['all'] },
+      { title: "Find Jobs", url: createPageUrl("Jobs"), icon: Briefcase, roles: ['user'] },
+      { title: "Post a Job", url: createPageUrl("PostJob"), icon: Plus, roles: ['consumer', 'guest'] },
+      { title: "Dashboard", url: createPageUrl("Dashboard"), icon: LayoutDashboard, roles: ['user'] },
+      { title: "Membership", url: createPageUrl("MembershipPlans"), icon: CreditCard, roles: ['user'] },
+      { title: "Admin", url: createPageUrl("AdminPanel"), icon: Shield, roles: ['admin'] },
+    ];
+
+    return items.filter(item => {
+      if (item.roles.includes('all')) return true;
+      if (!user && item.roles.includes('guest')) return true;
+      if (isAdmin && item.roles.includes('admin')) return true;
+      if (isTradesperson && item.roles.includes('user')) return true;
+      if (isConsumer && item.roles.includes('consumer')) return true;
+      return false;
+    });
+  }, [user, isAdmin, isTradesperson, isConsumer]);
+
+  const handleLogout = () => {
+    base44.auth.logout();
+  };
+
+  return (
+    <SidebarProvider>
+      <div className="min-h-screen flex w-full bg-gray-50">
+        <Sidebar className="border-r border-gray-200">
+          <SidebarHeader className="border-b border-gray-200 p-4">
+            <Link to={createPageUrl("Homepage")} className="flex items-center gap-2">
+              <div className="w-8 h-8 bg-gradient-to-r from-blue-500 to-blue-600 rounded-lg flex items-center justify-center">
+                <Briefcase className="w-5 h-5 text-white" />
+              </div>
+              <div>
+                <h2 className="font-semibold text-gray-900">David Foxter</h2>
+                <p className="text-xs text-gray-500">Quality leads for tradespeople</p>
+              </div>
+            </Link>
+          </SidebarHeader>
+          
+          <SidebarContent className="p-2">
+            <SidebarGroup>
+              <SidebarGroupContent>
+                <SidebarMenu>
+                  {navigationItems.map((item) => (
+                    <SidebarMenuItem key={item.title}>
+                      <SidebarMenuButton 
+                        asChild 
+                        className={`hover:bg-blue-50 hover:text-blue-700 transition-colors duration-200 rounded-lg mb-1 ${
+                          location.pathname === item.url ? 'bg-blue-50 text-blue-700' : ''
+                        }`}
+                      >
+                        <Link to={item.url} className="flex items-center gap-3 px-3 py-2">
+                          <item.icon className="w-4 h-4" />
+                          <span className="font-medium">{item.title}</span>
+                        </Link>
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  ))}
+                </SidebarMenu>
+              </SidebarGroupContent>
+            </SidebarGroup>
+
+            {membership && (
+              <SidebarGroup>
+                <SidebarGroupContent>
+                  <div className="px-3 py-2 space-y-2">
+                    <div className="text-xs font-medium text-gray-500 uppercase">Your Plan</div>
+                    <div className="p-3 bg-blue-50 rounded-lg">
+                      <p className="font-semibold text-blue-900">{membership.plan_name}</p>
+                      <p className="text-sm text-blue-700">{membership.points_balance} points</p>
+                    </div>
+                  </div>
+                </SidebarGroupContent>
+              </SidebarGroup>
+            )}
+          </SidebarContent>
+
+          <SidebarFooter className="border-t border-gray-200 p-4">
+            {user ? (
+              <div className="space-y-2">
+                <div className="flex items-center gap-3">
+                  <div className="w-8 h-8 bg-blue-100 rounded-full flex items-center justify-center">
+                    <span className="text-blue-600 font-medium text-sm">
+                      {user.full_name?.[0]?.toUpperCase() || user.email[0].toUpperCase()}
+                    </span>
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <p className="font-medium text-gray-900 text-sm truncate">
+                      {user.full_name || 'User'}
+                    </p>
+                    <p className="text-xs text-gray-500 truncate">{user.email}</p>
+                  </div>
+                </div>
+                <Button 
+                  variant="ghost" 
+                  size="sm" 
+                  onClick={handleLogout}
+                  className="w-full justify-start gap-2"
+                >
+                  <LogOut className="w-4 h-4" />
+                  Log out
+                </Button>
+              </div>
+            ) : (
+              <Button 
+                onClick={() => base44.auth.redirectToLogin(location.pathname)}
+                className="w-full"
+              >
+                Sign In
+              </Button>
+            )}
+          </SidebarFooter>
+        </Sidebar>
+
+        <main className="flex-1 flex flex-col">
+          <header className="bg-white border-b border-gray-200 px-6 py-4 md:hidden">
+            <div className="flex items-center gap-4">
+              <SidebarTrigger className="hover:bg-gray-100 p-2 rounded-lg transition-colors duration-200" />
+              <h1 className="text-xl font-semibold">David Foxter</h1>
+            </div>
+          </header>
+
+          <div className="flex-1 overflow-auto">
+            {children}
+          </div>
+        </main>
+      </div>
+    </SidebarProvider>
+  );
